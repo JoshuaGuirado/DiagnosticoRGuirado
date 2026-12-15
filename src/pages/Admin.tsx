@@ -3,20 +3,58 @@ import { useStore } from '@/src/store';
 import { Card } from '@/src/components/ui/card';
 import { Button } from '@/src/components/ui/button';
 import { Link } from 'react-router-dom';
-import { Search, Trash2, ExternalLink, BarChart3, Users, CheckCircle, AlertTriangle, Loader2, LogOut } from 'lucide-react';
+import { Search, Trash2, ExternalLink, BarChart3, Users, CheckCircle, AlertTriangle, Loader2, LogOut, RefreshCw, UploadCloud } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/src/lib/supabase';
+import type { DiagnosticResult } from '@/src/store';
+
+const toDbRow = (r: DiagnosticResult) => ({
+  id: r.id,
+  type: r.type,
+  client_name: r.clientName,
+  company_name: r.companyName,
+  email: r.email,
+  phone: r.phone,
+  city: r.city,
+  segment: r.segment,
+  operation_time: r.operationTime,
+  own_units: r.ownUnits,
+  revenue: r.revenue,
+  date: r.date,
+  score: r.score,
+  category_scores: r.categoryScores,
+  category_max_scores: r.categoryMaxScores,
+  answers: r.answers,
+  feedback_rating: r.feedbackRating ?? null,
+});
+
+const explainDbError = (err: { message?: string; code?: string } | null | undefined) => {
+  const msg = err?.message || 'Erro desconhecido';
+  if (err?.code === '42P01' || err?.code === 'PGRST205' || /does not exist|could not find the table/i.test(msg)) {
+    return `A tabela "diagnostics" não existe no Supabase. Rode o arquivo supabase/schema.sql no SQL Editor do Supabase. (${msg})`;
+  }
+  if (err?.code === '42501' || /permission denied|row-level security/i.test(msg)) {
+    return `O Supabase bloqueou o acesso (RLS/permissões). Rode o arquivo supabase/schema.sql para criar as políticas. (${msg})`;
+  }
+  if (/invalid api key|jwt/i.test(msg)) {
+    return `Chave do Supabase inválida. Confira VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY na Vercel e faça um novo deploy. (${msg})`;
+  }
+  return msg;
+};
 
 export function Admin() {
   const { results, deleteResult, isAdminAuthenticated, setAdminAuthenticated } = useStore();
   const [searchTerm, setSearchTerm] = useState('');
   const [password, setPassword] = useState('');
   
-  const [dbResults, setDbResults] = useState<any[]>([]);
+  const [dbResults, setDbResults] = useState<DiagnosticResult[]>([]);
   const [loading, setLoading] = useState(isSupabaseConfigured);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
 
   const fetchDbResults = async () => {
     if (!isAdminAuthenticated || !isSupabaseConfigured || !supabase) return;
     setLoading(true);
+    setDbError(null);
     try {
       const { data, error } = await supabase
         .from('diagnostics')
@@ -25,6 +63,7 @@ export function Admin() {
 
       if (error) {
         console.error('Error fetching admin data:', error);
+        setDbError(explainDbError(error));
       } else if (data) {
         const mapped = data.map(item => ({
           id: item.id,
@@ -47,10 +86,31 @@ export function Admin() {
         }));
         setDbResults(mapped);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to fetch admin data from Supabase:', err);
+      setDbError(explainDbError(err));
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Envia ao Supabase os pré-diagnósticos que só ficaram salvos neste navegador
+  const syncLocalToDb = async (items: DiagnosticResult[]) => {
+    if (!isSupabaseConfigured || !supabase || items.length === 0) return;
+    setSyncing(true);
+    try {
+      const { error } = await supabase
+        .from('diagnostics')
+        .upsert(items.map(toDbRow), { onConflict: 'id' });
+      if (error) {
+        alert('Não foi possível enviar ao banco: ' + explainDbError(error));
+      } else {
+        await fetchDbResults();
+      }
+    } catch (err: any) {
+      alert('Não foi possível enviar ao banco: ' + explainDbError(err));
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -79,6 +139,8 @@ export function Admin() {
 
         if (error) {
           console.error('Error deleting from Supabase:', error);
+          alert('Não foi possível excluir no banco: ' + explainDbError(error));
+          fetchDbResults();
         }
       } catch (err) {
         console.error('Failed to delete from Supabase:', err);
@@ -125,11 +187,18 @@ export function Admin() {
     );
   }
 
-  const displayResults = isSupabaseConfigured ? dbResults : results;
+  // Junta o que está no banco com o que ficou salvo só neste navegador,
+  // para que nenhum relatório "suma" do histórico.
+  const dbIds = new Set(dbResults.map(r => r.id));
+  const localOnly = isSupabaseConfigured ? results.filter(r => !dbIds.has(r.id)) : [];
+  const localOnlyIds = new Set(localOnly.map(r => r.id));
+  const displayResults: DiagnosticResult[] = isSupabaseConfigured ? [...dbResults, ...localOnly] : results;
 
-  const filteredResults = displayResults.filter(r => 
-    r.clientName.toLowerCase().includes(searchTerm.toLowerCase()) || 
-    r.type.toLowerCase().includes(searchTerm.toLowerCase())
+  const term = searchTerm.toLowerCase();
+  const filteredResults = displayResults.filter(r =>
+    (r.clientName || '').toLowerCase().includes(term) ||
+    (r.companyName || '').toLowerCase().includes(term) ||
+    (r.type || '').toLowerCase().includes(term)
   ).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
   // Stats
@@ -154,6 +223,37 @@ export function Admin() {
           <LogOut className="w-4 h-4" /> Sair do Painel
         </Button>
       </div>
+
+      {/* Avisos de conexão com o banco */}
+      {!isSupabaseConfigured && (
+        <div className="flex gap-3 items-start bg-yellow-50 border border-yellow-200 text-yellow-800 p-4 rounded-2xl text-sm">
+          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Supabase não configurado neste deploy</p>
+            <p>O histórico abaixo mostra apenas os pré-diagnósticos feitos <b>neste navegador</b>. Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY nas variáveis de ambiente da Vercel e faça um novo deploy para ver os relatórios de todos os clientes.</p>
+          </div>
+        </div>
+      )}
+      {dbError && (
+        <div className="flex gap-3 items-start bg-red-50 border border-red-200 text-red-800 p-4 rounded-2xl text-sm">
+          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Erro ao carregar os pré-diagnósticos do banco</p>
+            <p className="break-words">{dbError}</p>
+          </div>
+        </div>
+      )}
+      {localOnly.length > 0 && !loading && (
+        <div className="flex flex-col sm:flex-row gap-3 sm:items-center justify-between bg-blue-50 border border-blue-200 text-blue-800 p-4 rounded-2xl text-sm">
+          <p>
+            <b>{localOnly.length}</b> pré-diagnóstico(s) estão salvos só neste navegador e não chegaram ao banco.
+          </p>
+          <Button size="sm" onClick={() => syncLocalToDb(localOnly)} disabled={syncing} className="gap-1.5 cursor-pointer">
+            {syncing ? <Loader2 className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
+            Enviar ao banco
+          </Button>
+        </div>
+      )}
 
       {/* Dashboard Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -201,7 +301,14 @@ export function Admin() {
       {/* List */}
       <Card className="p-0">
         <div className="p-6 md:p-8 border-b border-gray-100 flex flex-col sm:flex-row justify-between items-center gap-4">
-          <h2 className="text-xl font-bold text-[#1A2840]">Histórico</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl font-bold text-[#1A2840]">Histórico</h2>
+            {isSupabaseConfigured && (
+              <Button variant="ghost" size="sm" className="h-8 w-8 p-0 cursor-pointer" onClick={fetchDbResults} title="Recarregar">
+                <RefreshCw className={`w-4 h-4 text-gray-500 ${loading ? 'animate-spin' : ''}`} />
+              </Button>
+            )}
+          </div>
           <div className="relative w-full sm:w-72">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
             <input 
@@ -246,6 +353,12 @@ export function Admin() {
                   <tr key={r.id} className="hover:bg-gray-50/50 transition-colors">
                     <td className="px-6 md:px-8 py-4">
                       <div className="font-semibold text-[#1A2840]">{r.clientName}</div>
+                      {r.companyName && <div className="text-xs text-gray-500">{r.companyName}</div>}
+                      {localOnlyIds.has(r.id) && (
+                        <span className="inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-blue-100 text-blue-700">
+                          Só neste navegador
+                        </span>
+                      )}
                     </td>
                     <td className="px-6 md:px-8 py-4">
                       <span className={`inline-block px-2.5 py-1 rounded-lg text-xs font-medium ${
@@ -255,7 +368,7 @@ export function Admin() {
                       </span>
                     </td>
                     <td className="px-6 md:px-8 py-4 text-gray-500 text-sm">
-                      {new Date(r.date).toLocaleDateString('pt-BR')}
+                      {r.date ? new Date(r.date.length === 10 ? `${r.date}T12:00:00` : r.date).toLocaleDateString('pt-BR') : '-'}
                     </td>
                     <td className="px-6 md:px-8 py-4">
                       <div className="flex justify-center">
